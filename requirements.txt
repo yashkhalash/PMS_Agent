@@ -1,0 +1,7 @@
+streamlit>=1.48
+playwright>=1.55
+chromadb>=1.0
+openai>=1.0
+python-dotenv>=1.0
+pypdf>=5.0
+requests>=2.31
