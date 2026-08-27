@@ -2,6 +2,7 @@ from pathlib import Path
 import chromadb
 from openai import OpenAI
 from backend.config import settings
+from backend.graph import build_rag_graph, run_rag_graph
 
 class RAGEngine:
     def __init__(self):
@@ -14,6 +15,9 @@ class RAGEngine:
             api_key=settings.LLM_API_KEY,
             base_url=settings.LLM_BASE_URL or None
         ) if settings.LLM_API_KEY else None
+        # retrieve -> generate, with a query-rewrite retry when the first
+        # pass comes back empty. See backend/graph.py.
+        self._graph = build_rag_graph(self)
 
     def count(self):
         return self.collection.count()
@@ -72,46 +76,4 @@ class RAGEngine:
         return list(zip(docs, metas))
 
     def answer(self, question):
-        hits = self.retrieve(question)
-
-        if not hits:
-            return (
-                "I don't have any indexed PMS policy content yet. "
-                "Please click **Sync PMS Policies** first."
-            ), []
-
-        context = "\n\n".join(
-            f'SOURCE: {m.get("title")} ({m.get("url")})\n{d}'
-            for d, m in hits
-        )
-        sources = list(dict.fromkeys(m.get("title", "PMS") for _, m in hits))
-
-        if not self.llm:
-            return (
-                "I found relevant policy content, but no LLM API key is configured.\n\n"
-                "Relevant content:\n\n" + context[:5000]
-            ), sources
-
-        prompt = f"""
-You are an internal employee policy assistant.
-Answer ONLY from the supplied context.
-If the answer is not present, say that the policy information was not found.
-Do not invent HR rules, dates, benefits, approvals, or exceptions.
-Keep the answer concise and practical.
-
-CONTEXT:
-{context}
-
-QUESTION:
-{question}
-"""
-
-        response = self.llm.chat.completions.create(
-            model=settings.LLM_MODEL,
-            messages=[
-                {"role": "system", "content": "You answer using retrieved company policy context."},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.1,
-        )
-        return response.choices[0].message.content, sources
+        return run_rag_graph(self._graph, question)

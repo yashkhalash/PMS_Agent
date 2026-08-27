@@ -5,3 +5,4 @@ openai>=1.0
 python-dotenv>=1.0
 pypdf>=5.0
 requests>=2.31
+langgraph>=0.2
