@@ -2,7 +2,16 @@ from pathlib import Path
 import chromadb
 from openai import OpenAI
 from backend.config import settings
-from backend.graph import build_rag_graph, run_rag_graph
+from backend.graph import build_context_graph, run_context_graph
+
+SYSTEM_PROMPT = "You answer using retrieved company policy context."
+ANSWER_INSTRUCTIONS = """You are an internal employee policy assistant.
+Answer ONLY from the supplied context.
+If the answer is not present, say that the policy information was not found.
+Do not invent HR rules, dates, benefits, approvals, or exceptions.
+Keep the answer concise and practical. Use the conversation history only to
+understand what the user means (e.g. follow-ups) — never as a source of
+policy facts."""
 
 class RAGEngine:
     def __init__(self):
@@ -15,9 +24,10 @@ class RAGEngine:
             api_key=settings.LLM_API_KEY,
             base_url=settings.LLM_BASE_URL or None
         ) if settings.LLM_API_KEY else None
-        # retrieve -> generate, with a query-rewrite retry when the first
-        # pass comes back empty. See backend/graph.py.
-        self._graph = build_rag_graph(self)
+        # condense (memory-aware) -> retrieve -> retry-on-empty.
+        # See backend/graph.py. Generation happens outside the graph so it
+        # can stream token-by-token to the UI.
+        self._context_graph = build_context_graph(self)
 
     def count(self):
         return self.collection.count()
@@ -75,5 +85,66 @@ class RAGEngine:
         metas = result.get("metadatas", [[]])[0]
         return list(zip(docs, metas))
 
-    def answer(self, question):
-        return run_rag_graph(self._graph, question)
+    def stream_answer(self, question, history=None):
+        """
+        Returns (chunk_generator, sources). Sources are known up front
+        (retrieval finishes before generation starts), so callers can show
+        them without waiting for the stream to finish.
+        history: list of {"role": "user"|"assistant", "content": str},
+        most-recent-last, NOT including the current question.
+        """
+        history = history or []
+        hits, _ = run_context_graph(self._context_graph, question, history)
+
+        if not hits:
+            def _empty():
+                yield (
+                    "I don't have any indexed PMS policy content yet. "
+                    "Please click **Sync PMS Policies** first."
+                )
+            return _empty(), []
+
+        context = "\n\n".join(
+            f'SOURCE: {m.get("title")} ({m.get("url")})\n{d}' for d, m in hits
+        )
+        sources = list(dict.fromkeys(m.get("title", "PMS") for _, m in hits))
+
+        if not self.llm:
+            def _no_llm():
+                yield (
+                    "I found relevant policy content, but no LLM API key is configured.\n\n"
+                    "Relevant content:\n\n" + context[:5000]
+                )
+            return _no_llm(), sources
+
+        user_prompt = f"""{ANSWER_INSTRUCTIONS}
+
+CONTEXT:
+{context}
+
+QUESTION:
+{question}
+"""
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        messages.extend(history[-6:])  # short-term memory, capped
+        messages.append({"role": "user", "content": user_prompt})
+
+        stream = self.llm.chat.completions.create(
+            model=settings.LLM_MODEL,
+            messages=messages,
+            temperature=0.1,
+            stream=True,
+        )
+
+        def _chunks():
+            for event in stream:
+                delta = event.choices[0].delta.content
+                if delta:
+                    yield delta
+
+        return _chunks(), sources
+
+    def answer(self, question, history=None):
+        """Non-streaming convenience wrapper (used by scripts/tests)."""
+        chunks, sources = self.stream_answer(question, history)
+        return "".join(chunks), sources

@@ -1,96 +1,78 @@
 """
-LangGraph-based answer pipeline with a query-rewrite retry loop.
+LangGraph context-preparation pipeline.
 
-Plain retrieve -> generate misses questions phrased differently than the
-indexed text (e.g. "Holiday list for August 2026" vs. a PDF titled
-"HOLIDAY LIST 2026" with a plain date table). This graph adds one retry:
-if the first generation says the info wasn't found, an LLM rewrites the
-query into terms closer to how PMS content is actually worded, then
-retrieval + generation run again.
+Generation happens outside the graph (in RAGEngine.stream_answer) because
+it needs to stream token-by-token to the UI. This graph is only
+responsible for turning (question, chat history) into the right set of
+retrieved chunks:
 
-    retrieve -> generate -> [not found? -> rewrite -> retrieve -> generate] -> END
+    condense (memory) -> retrieve -> [empty? -> rewrite -> retrieve] -> END
+
+- condense: if there's prior conversation, rewrite a follow-up like
+  "what about CL?" into a standalone question ("how many CL remain for
+  Yash Khalash") using the chat history, so retrieval isn't blind to
+  context the user already gave.
+- rewrite: if retrieval comes back empty, ask the LLM to restate the
+  question in terms closer to how PMS content is actually worded
+  (e.g. "holiday list for August 2026" -> "HOLIDAY LIST 2026"), then
+  retry retrieval once.
 """
-from typing import TypedDict, List, Tuple, Any
+from typing import TypedDict, List, Tuple, Dict, Any
 from langgraph.graph import StateGraph, END
 from backend.config import settings
 
 MAX_RETRIES = 1
-_NOT_FOUND_MARKERS = (
-    "not found",
-    "don't have any indexed",
-    "no llm api key",
-)
+HISTORY_TURNS = 6  # messages (not exchanges) fed into condensing
 
 
-class RAGState(TypedDict):
-    question: str            # current query used for retrieval (may be rewritten)
-    original_question: str   # what the user actually asked; always shown to the LLM
+class ContextState(TypedDict):
+    question: str            # current retrieval query (may be condensed/rewritten)
+    original_question: str   # verbatim user question
+    history: List[Dict[str, str]]
     retries: int
     hits: List[Tuple[str, dict]]
-    answer: str
-    sources: List[str]
 
 
-def build_rag_graph(rag_engine):
-    def retrieve_node(state: RAGState) -> dict:
+def build_context_graph(rag_engine):
+    def condense_node(state: ContextState) -> dict:
+        history = state["history"]
+        if not history or not rag_engine.llm:
+            return {"question": state["original_question"]}
+
+        transcript = "\n".join(
+            f'{h["role"]}: {h["content"]}' for h in history[-HISTORY_TURNS:]
+        )
+        prompt = f"""Given the conversation so far and a follow-up question, rewrite
+the follow-up as a standalone question that includes any context it
+implicitly relies on. If the follow-up is already standalone, return it
+unchanged. Return ONLY the rewritten question, nothing else.
+
+CONVERSATION SO FAR:
+{transcript}
+
+FOLLOW-UP QUESTION:
+{state["original_question"]}
+
+STANDALONE QUESTION:"""
+        response = rag_engine.llm.chat.completions.create(
+            model=settings.LLM_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0,
+        )
+        standalone = (response.choices[0].message.content or "").strip()
+        return {"question": standalone or state["original_question"]}
+
+    def retrieve_node(state: ContextState) -> dict:
         hits = rag_engine.retrieve(state["question"])
         return {"hits": hits}
 
-    def generate_node(state: RAGState) -> dict:
-        hits = state["hits"]
-        if not hits:
-            return {
-                "answer": (
-                    "I don't have any indexed PMS policy content yet. "
-                    "Please click **Sync PMS Policies** first."
-                ),
-                "sources": [],
-            }
+    def rewrite_node(state: ContextState) -> dict:
+        prompt = f"""Rewrite the following question into a short keyword-style search
+query more likely to match internal PMS documents (policy PDFs,
+dashboards, reports). Expand abbreviations, drop filler words. Return
+ONLY the rewritten query.
 
-        context = "\n\n".join(
-            f'SOURCE: {m.get("title")} ({m.get("url")})\n{d}' for d, m in hits
-        )
-        sources = list(dict.fromkeys(m.get("title", "PMS") for _, m in hits))
-
-        if not rag_engine.llm:
-            return {
-                "answer": (
-                    "I found relevant policy content, but no LLM API key is configured.\n\n"
-                    "Relevant content:\n\n" + context[:5000]
-                ),
-                "sources": sources,
-            }
-
-        prompt = f"""
-You are an internal employee policy assistant.
-Answer ONLY from the supplied context.
-If the answer is not present, say that the policy information was not found.
-Do not invent HR rules, dates, benefits, approvals, or exceptions.
-Keep the answer concise and practical.
-
-CONTEXT:
-{context}
-
-QUESTION:
-{state["original_question"]}
-"""
-        response = rag_engine.llm.chat.completions.create(
-            model=settings.LLM_MODEL,
-            messages=[
-                {"role": "system", "content": "You answer using retrieved company policy context."},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.1,
-        )
-        return {"answer": response.choices[0].message.content, "sources": sources}
-
-    def rewrite_node(state: RAGState) -> dict:
-        prompt = f"""Rewrite the following employee-policy question into a short
-keyword-style search query more likely to match internal PMS documents
-(policy PDFs, dashboards, reports). Expand abbreviations, drop filler
-words, keep it factual. Return ONLY the rewritten query, nothing else.
-
-Original question: {state["original_question"]}"""
+Question: {state["question"]}"""
         response = rag_engine.llm.chat.completions.create(
             model=settings.LLM_MODEL,
             messages=[{"role": "user", "content": prompt}],
@@ -98,38 +80,37 @@ Original question: {state["original_question"]}"""
         )
         rewritten = (response.choices[0].message.content or "").strip()
         return {
-            "question": rewritten or state["original_question"],
+            "question": rewritten or state["question"],
             "retries": state["retries"] + 1,
         }
 
-    def should_retry(state: RAGState) -> str:
+    def should_retry(state: ContextState) -> str:
         if not rag_engine.llm or state["retries"] >= MAX_RETRIES:
             return "end"
-        answer_lower = state["answer"].lower()
-        if any(marker in answer_lower for marker in _NOT_FOUND_MARKERS):
-            return "rewrite"
-        return "end"
+        return "end" if state["hits"] else "rewrite"
 
-    graph = StateGraph(RAGState)
+    graph = StateGraph(ContextState)
+    graph.add_node("condense", condense_node)
     graph.add_node("retrieve", retrieve_node)
-    graph.add_node("generate", generate_node)
     graph.add_node("rewrite", rewrite_node)
 
-    graph.set_entry_point("retrieve")
-    graph.add_edge("retrieve", "generate")
-    graph.add_conditional_edges("generate", should_retry, {"rewrite": "rewrite", "end": END})
+    graph.set_entry_point("condense")
+    graph.add_edge("condense", "retrieve")
+    graph.add_conditional_edges("retrieve", should_retry, {"rewrite": "rewrite", "end": END})
     graph.add_edge("rewrite", "retrieve")
 
     return graph.compile()
 
 
-def run_rag_graph(compiled_graph, question: str) -> Tuple[str, List[str]]:
+def run_context_graph(
+    compiled_graph, question: str, history: List[Dict[str, str]]
+) -> Tuple[List[Tuple[str, dict]], str]:
+    """Returns (hits, standalone_question_used_for_retrieval)."""
     final_state: Any = compiled_graph.invoke({
         "question": question,
         "original_question": question,
+        "history": history,
         "retries": 0,
         "hits": [],
-        "answer": "",
-        "sources": [],
     })
-    return final_state["answer"], final_state["sources"]
+    return final_state["hits"], final_state["question"]

@@ -34,28 +34,47 @@ with st.sidebar:
         rag.clear()
         st.success("Knowledge base cleared.")
 
+    st.divider()
+    if st.button("🆕 New Chat", use_container_width=True):
+        st.session_state.messages = []
+        st.rerun()
+
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
+# --- render prior turns ---
 for m in st.session_state.messages:
-    with st.chat_message(m["role"]):
+    avatar = "🧑" if m["role"] == "user" else "🤖"
+    with st.chat_message(m["role"], avatar=avatar):
         st.markdown(m["content"])
         if m.get("sources"):
-            st.caption("Sources: " + ", ".join(m["sources"]))
+            with st.expander(f"📎 {len(m['sources'])} source(s)"):
+                for s in m["sources"]:
+                    st.markdown(f"- {s}")
 
 question = st.chat_input("Ask about company policies, leave, attendance, HR rules...")
 
 if question:
     st.session_state.messages.append({"role": "user", "content": question})
-    with st.chat_message("user"):
+    with st.chat_message("user", avatar="🧑"):
         st.markdown(question)
 
-    with st.chat_message("assistant"):
+    # Short-term memory: prior turns only, formatted for the LLM.
+    history = [
+        {"role": m["role"], "content": m["content"]}
+        for m in st.session_state.messages[:-1]
+        if m["role"] in ("user", "assistant")
+    ]
+
+    with st.chat_message("assistant", avatar="🤖"):
         with st.spinner("Searching policy knowledge..."):
-            answer, sources = rag.answer(question)
-        st.markdown(answer)
+            chunks, sources = rag.stream_answer(question, history)
+        answer = st.write_stream(chunks)
         if sources:
-            st.caption("Sources: " + ", ".join(sources))
+            with st.expander(f"📎 {len(sources)} source(s)"):
+                for s in sources:
+                    st.markdown(f"- {s}")
+
     st.session_state.messages.append({
         "role": "assistant", "content": answer, "sources": sources
     })
