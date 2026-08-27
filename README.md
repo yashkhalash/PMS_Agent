@@ -46,6 +46,9 @@ pip install -r requirements.txt
 playwright install chromium
 ```
 
+For Streamlit Community Cloud, also commit `packages.txt` (system libs for Chromium).
+The app auto-runs `playwright install chromium` on first startup in the cloud.
+
 ### 3. Start
 
 ```bash

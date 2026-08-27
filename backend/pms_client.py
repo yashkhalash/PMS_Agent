@@ -1,6 +1,8 @@
 import io
 import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -23,33 +25,81 @@ _PROFILE_TEXT = re.compile(r"edit\s*profile|my\s*profile", re.I)
 # Playwright times out at 30s even after load has already fired.
 _NAV_WAIT = "commit"
 _POST_NAV_MS = 1200
+_CHROMIUM_READY = False
+
+# Streamlit Cloud / container-friendly Chromium flags.
+_LAUNCH_ARGS = [
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-software-rasterizer",
+]
 
 
 def _ensure_playwright_browsers_path() -> None:
     preferred = Path.home() / ".cache" / "ms-playwright"
+    preferred.mkdir(parents=True, exist_ok=True)
     current = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
     broken = (
         not current
         or "cursor-sandbox-cache" in current
         or not Path(current).exists()
     )
-    if preferred.exists() and broken:
+    if broken:
         os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(preferred)
 
 
-def _launch_browser(playwright):
+def ensure_chromium_installed() -> None:
+    """
+    Download Chromium into the user cache when missing.
+    Required on Streamlit Community Cloud (pip installs Playwright, not browsers).
+    """
+    global _CHROMIUM_READY
+    if _CHROMIUM_READY:
+        return
+
     _ensure_playwright_browsers_path()
-    try:
-        return playwright.chromium.launch(headless=True)
-    except Exception as first_err:
+    # Idempotent: downloads only if this Playwright version's browser is missing.
+    cmd = [sys.executable, "-m", "playwright", "install", "chromium"]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(
+            "Failed to install Playwright Chromium on this host.\n"
+            f"Command: {' '.join(cmd)}\n"
+            f"{(result.stderr or result.stdout or '')[:800]}"
+        )
+
+    _CHROMIUM_READY = True
+
+
+def _launch_browser(playwright):
+    global _CHROMIUM_READY
+    ensure_chromium_installed()
+    last_err = None
+    for kwargs in (
+        {"headless": True, "args": _LAUNCH_ARGS},
+        {"headless": True, "args": _LAUNCH_ARGS, "channel": "chromium"},
+    ):
         try:
-            return playwright.chromium.launch(headless=True, channel="chromium")
-        except Exception:
-            raise RuntimeError(
-                "Playwright Chromium is not installed. Run:\n"
-                "  playwright install chromium\n"
-                f"Original error: {first_err}"
-            ) from first_err
+            return playwright.chromium.launch(**kwargs)
+        except Exception as err:
+            last_err = err
+            if "Executable doesn't exist" not in str(err):
+                continue
+            _CHROMIUM_READY = False
+            cmd = [sys.executable, "-m", "playwright", "install", "chromium"]
+            subprocess.run(cmd, capture_output=True, text=True)
+            _CHROMIUM_READY = True
+            try:
+                return playwright.chromium.launch(headless=True, args=_LAUNCH_ARGS)
+            except Exception as retry_err:
+                last_err = retry_err
+
+    raise RuntimeError(
+        "Playwright Chromium is not available.\n"
+        "On Streamlit Cloud, ensure packages.txt is deployed, then redeploy.\n"
+        f"Original error: {last_err}"
+    ) from last_err
 
 
 def _new_page(browser):

@@ -3,14 +3,14 @@ from pathlib import Path
 
 # Fix Cursor sandbox Playwright path before any browser automation.
 _ms = Path.home() / ".cache" / "ms-playwright"
+_ms.mkdir(parents=True, exist_ok=True)
 _cur = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
-if _ms.exists() and (
-    not _cur or "cursor-sandbox-cache" in _cur or not Path(_cur).exists()
-):
+if not _cur or "cursor-sandbox-cache" in _cur or not Path(_cur).exists():
     os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(_ms)
 
 import streamlit as st
 
+from backend.pms_client import ensure_chromium_installed
 from ui.chat import render_chat
 from ui.login import render_login
 from ui.profile import render_profile
@@ -22,6 +22,16 @@ st.set_page_config(
     page_icon="💠",
     layout="wide",
 )
+
+
+@st.cache_resource(show_spinner="Preparing browser for PMS login…")
+def _bootstrap_playwright():
+    ensure_chromium_installed()
+    return True
+
+
+# Install Chromium once per container (needed on Streamlit Community Cloud).
+_bootstrap_playwright()
 
 if not st.session_state.get("authenticated"):
     render_login()

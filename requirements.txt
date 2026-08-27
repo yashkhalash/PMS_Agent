@@ -1,5 +1,5 @@
 streamlit>=1.48
-playwright>=1.55
+playwright==1.49.1
 chromadb>=1.0
 openai>=1.0
 python-dotenv>=1.0
