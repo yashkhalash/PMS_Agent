@@ -26,11 +26,15 @@ st.set_page_config(
 
 @st.cache_resource(show_spinner="Preparing browser for PMS login…")
 def _bootstrap_playwright():
-    ensure_chromium_installed()
-    return True
+    try:
+        ensure_chromium_installed()
+        return True
+    except Exception as exc:
+        # Don't block the UI from loading; login will retry install.
+        print(f"[bootstrap] Playwright Chromium install deferred: {exc}")
+        return False
 
 
-# Install Chromium once per container (needed on Streamlit Community Cloud).
 _bootstrap_playwright()
 
 if not st.session_state.get("authenticated"):
