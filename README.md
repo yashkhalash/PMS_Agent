@@ -4,7 +4,7 @@
 
 Employee
   ↓
-Streamlit UI
+Streamlit UI (login → assistant / profile / settings)
   ↓
 Python RAG service
   ├── ChromaDB vector store
@@ -15,13 +15,11 @@ Python RAG service
 
 ## Features
 
-- Login to an internal PMS portal with Playwright.
-- Extract policy page text after authentication.
-- Chunk and index content in persistent ChromaDB.
-- Retrieve relevant policy chunks for employee questions.
-- Generate grounded answers using an OpenAI-compatible LLM.
-- Display source policy titles.
-- Credentials are loaded from `.env`, never hard-coded.
+- Custom Nyusoft-style login page is the first screen. PMS username and password are entered there (not stored in `.env`).
+- Password field includes a show/hide eye toggle.
+- Profile page loads employee fields, photo, and leave balance from PMS after sign-in.
+- Settings page stores LLM and vector-store config globally in `data/app_settings.json`.
+- After login, extract policy page text, chunk and index it in ChromaDB, and answer from retrieved policy chunks.
 
 ## Setup
 
@@ -48,29 +46,15 @@ pip install -r requirements.txt
 playwright install chromium
 ```
 
-### 3. Configure credentials
-
-```bash
-cp .env.example .env
-```
-
-Edit `.env`:
-
-```env
-PMS_USERNAME=your_username
-PMS_PASSWORD=your_password
-LLM_API_KEY=your_api_key
-```
-
-Never commit `.env` to Git.
-
-### 4. Start
+### 3. Start
 
 ```bash
 streamlit run app.py
 ```
 
-Then open the local Streamlit URL.
+The app opens on the login page. Sign in with your PMS user name and password. Then open **Settings** to save the LLM API key, model, base URL, Chroma path, and collection name. Those values persist in `data/app_settings.json` (this folder is gitignored).
+
+PMS credentials stay in the current session only. "Remember me" stores the user name locally, never the password.
 
 ## Important production notes
 
@@ -106,7 +90,7 @@ For a larger company deployment, keep Playwright in a worker process rather than
 
 ## Security
 
-- Store secrets in environment variables or a secret manager.
+- Store LLM secrets in the in-app Settings page (or a secret manager), not in git.
 - Use HTTPS.
 - Use SSO/OIDC where available.
 - Restrict PMS automation to approved routes.

@@ -1,7 +1,7 @@
 from pathlib import Path
 import chromadb
 from openai import OpenAI
-from backend.config import settings
+from backend.config import Settings, load_settings
 from backend.graph import build_context_graph, run_context_graph
 
 SYSTEM_PROMPT = "You answer using retrieved company policy context."
@@ -14,16 +14,18 @@ understand what the user means (e.g. follow-ups) — never as a source of
 policy facts."""
 
 class RAGEngine:
-    def __init__(self):
-        Path(settings.CHROMA_PATH).mkdir(parents=True, exist_ok=True)
-        self.client = chromadb.PersistentClient(path=settings.CHROMA_PATH)
+    def __init__(self, cfg: Settings | None = None):
+        self.cfg = cfg or load_settings()
+        self.llm_model = self.cfg.LLM_MODEL
+        Path(self.cfg.CHROMA_PATH).mkdir(parents=True, exist_ok=True)
+        self.client = chromadb.PersistentClient(path=self.cfg.CHROMA_PATH)
         self.collection = self.client.get_or_create_collection(
-            name=settings.COLLECTION_NAME
+            name=self.cfg.COLLECTION_NAME
         )
         self.llm = OpenAI(
-            api_key=settings.LLM_API_KEY,
-            base_url=settings.LLM_BASE_URL or None
-        ) if settings.LLM_API_KEY else None
+            api_key=self.cfg.LLM_API_KEY,
+            base_url=self.cfg.LLM_BASE_URL or None
+        ) if self.cfg.LLM_API_KEY else None
         # condense (memory-aware) -> retrieve -> retry-on-empty.
         # See backend/graph.py. Generation happens outside the graph so it
         # can stream token-by-token to the UI.
@@ -33,9 +35,9 @@ class RAGEngine:
         return self.collection.count()
 
     def clear(self):
-        self.client.delete_collection(settings.COLLECTION_NAME)
+        self.client.delete_collection(self.cfg.COLLECTION_NAME)
         self.collection = self.client.get_or_create_collection(
-            name=settings.COLLECTION_NAME
+            name=self.cfg.COLLECTION_NAME
         )
 
     def ingest_documents(self, docs):
@@ -130,7 +132,7 @@ QUESTION:
         messages.append({"role": "user", "content": user_prompt})
 
         stream = self.llm.chat.completions.create(
-            model=settings.LLM_MODEL,
+            model=self.llm_model,
             messages=messages,
             temperature=0.1,
             stream=True,

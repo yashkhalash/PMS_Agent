@@ -19,7 +19,6 @@ retrieved chunks:
 """
 from typing import TypedDict, List, Tuple, Dict, Any
 from langgraph.graph import StateGraph, END
-from backend.config import settings
 
 MAX_RETRIES = 1
 HISTORY_TURNS = 6  # messages (not exchanges) fed into condensing
@@ -55,7 +54,7 @@ FOLLOW-UP QUESTION:
 
 STANDALONE QUESTION:"""
         response = rag_engine.llm.chat.completions.create(
-            model=settings.LLM_MODEL,
+            model=rag_engine.llm_model,
             messages=[{"role": "user", "content": prompt}],
             temperature=0,
         )
@@ -74,7 +73,7 @@ ONLY the rewritten query.
 
 Question: {state["question"]}"""
         response = rag_engine.llm.chat.completions.create(
-            model=settings.LLM_MODEL,
+            model=rag_engine.llm_model,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
         )

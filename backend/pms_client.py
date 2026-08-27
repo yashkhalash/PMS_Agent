@@ -1,8 +1,13 @@
 import io
+import os
+import re
+from pathlib import Path
 from urllib.parse import urljoin, urlparse
+
 from playwright.sync_api import sync_playwright
 from pypdf import PdfReader
-from backend.config import settings
+
+from backend.config import load_settings
 
 # Nav links that don't lead to real content pages, or that mutate
 # state / log the user out — never crawl these.
@@ -11,67 +16,180 @@ _SKIP_HREF_SUBSTRINGS = (
     "pms_policy/dashboard",  # "Clear" filter action, not a content page
 )
 
+_PROFILE_HREF = re.compile(r"edit[-_]?profile", re.I)
+_PROFILE_TEXT = re.compile(r"edit\s*profile|my\s*profile", re.I)
+
+# NEVER use wait_until="networkidle" — PMS keeps long-polling open and
+# Playwright times out at 30s even after load has already fired.
+_NAV_WAIT = "commit"
+_POST_NAV_MS = 1200
+
+
+def _ensure_playwright_browsers_path() -> None:
+    preferred = Path.home() / ".cache" / "ms-playwright"
+    current = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
+    broken = (
+        not current
+        or "cursor-sandbox-cache" in current
+        or not Path(current).exists()
+    )
+    if preferred.exists() and broken:
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(preferred)
+
+
+def _launch_browser(playwright):
+    _ensure_playwright_browsers_path()
+    try:
+        return playwright.chromium.launch(headless=True)
+    except Exception as first_err:
+        try:
+            return playwright.chromium.launch(headless=True, channel="chromium")
+        except Exception:
+            raise RuntimeError(
+                "Playwright Chromium is not installed. Run:\n"
+                "  playwright install chromium\n"
+                f"Original error: {first_err}"
+            ) from first_err
+
+
+def _new_page(browser):
+    context = browser.new_context(ignore_https_errors=True)
+    # Keep defaults away from networkidle-style long waits.
+    context.set_default_timeout(20_000)
+    context.set_default_navigation_timeout(45_000)
+    page = context.new_page()
+    return context, page
+
+
+def _goto(page, url: str):
+    """Navigate without waiting for network idle (PMS never goes idle)."""
+    page.goto(url, wait_until=_NAV_WAIT, timeout=45_000)
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=15_000)
+    except Exception:
+        pass
+    page.wait_for_timeout(_POST_NAV_MS)
+
+
 class PMSClient:
     """
     Adapter for the internal PMS portal.
 
-    IMPORTANT:
-    Do not hard-code credentials. Put them in .env.
-    The selectors below are intentionally configurable because internal
-    portals can change their HTML.
-
-    PMS_POLICY_URL is now treated as the PMS base/entry URL (e.g.
-    https://pms1.nyusoft.in). After login, we discover the top-nav links
-    (Dashboard, Projects, Report, Leaves, Desktime, Overtime, Misc Work,
-    Policy, ...) and index each page's visible text. Any page that itself
-    links out to PDFs (like the Policy page) has those PDFs downloaded
-    and text-extracted too, since PMS card text alone often has no real
-    content.
+    Username/password come ONLY from the login form (session), never from .env.
     """
 
-    def fetch_policy_pages(self):
-        if not settings.PMS_USERNAME or not settings.PMS_PASSWORD:
-            raise RuntimeError("Set PMS_USERNAME and PMS_PASSWORD in .env")
+    def __init__(self, username: str, password: str, base_url: str | None = None):
+        self.username = (username or "").strip()
+        self.password = password or ""
+        self.base_url = (base_url or load_settings().PMS_POLICY_URL).rstrip("/")
 
+    def login_and_load_employee(self) -> dict:
+        """Authenticate with the supplied PMS credentials, then load profile."""
+        if not self.username or not self.password:
+            raise RuntimeError("User name and password are required.")
+
+        context = None
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page()
-            page.goto(settings.PMS_POLICY_URL, wait_until="networkidle")
+            browser = _launch_browser(p)
+            try:
+                context, page = _new_page(browser)
+                self._login(page)
 
-            self._login(page)
+                if self._still_on_login(page):
+                    hint = self._login_error_text(page)
+                    raise RuntimeError(
+                        hint
+                        or f"Login failed for '{self.username}'. "
+                        "Check user name and password."
+                    )
 
-            page.goto(settings.PMS_POLICY_URL, wait_until="networkidle")
-            page.wait_for_load_state("domcontentloaded")
+                display_name = self._extract_display_name(page) or self.username
+                fields = {}
+                photo_bytes = None
+                profile_url = urljoin(self.base_url + "/", "edit-profile")
+                leave_balance = ""
 
-            if "login" in page.url.lower():
-                browser.close()
-                raise RuntimeError(
-                    "Login failed: still on the login page after submitting "
-                    "credentials. Check PMS_USERNAME/PMS_PASSWORD in .env."
-                )
-
-            nav_links = self._discover_nav_links(page)
-
-            docs = []
-            for title, url in nav_links:
                 try:
-                    docs.extend(self._crawl_page(page, title, url))
-                except Exception as e:
-                    # One broken/slow nav page shouldn't kill the whole sync.
-                    print(f"[PMSClient] skipping {title} ({url}): {e}")
+                    _goto(page, profile_url)
+                    if not self._still_on_login(page):
+                        fields = self._extract_profile_fields_dict(page)
+                        photo_bytes = self._extract_profile_photo(page)
+                        display_name = (
+                            fields.get("Full Name")
+                            or fields.get("Name")
+                            or fields.get("Employee Name")
+                            or display_name
+                        )
+                except Exception as exc:
+                    print(f"[PMSClient] profile load skipped for {self.username}: {exc}")
 
-            browser.close()
+                try:
+                    leave_url = urljoin(self.base_url + "/", "pms_leave/dashboard")
+                    _goto(page, leave_url)
+                    if not self._still_on_login(page):
+                        leave_balance = self._extract_leave_balance(page)
+                except Exception as exc:
+                    print(f"[PMSClient] leave balance skipped for {self.username}: {exc}")
+
+                return {
+                    "fields": fields,
+                    "display_name": display_name,
+                    "photo_bytes": photo_bytes,
+                    "leave_balance": leave_balance,
+                    "profile_url": profile_url,
+                    "username": self.username,
+                }
+            finally:
+                if context is not None:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+                browser.close()
+
+    def fetch_policy_pages(self):
+        if not self.username or not self.password:
+            raise RuntimeError("Sign in first so PMS credentials are available.")
+
+        context = None
+        with sync_playwright() as p:
+            browser = _launch_browser(p)
+            try:
+                context, page = _new_page(browser)
+                self._login(page)
+
+                if self._still_on_login(page):
+                    raise RuntimeError(
+                        self._login_error_text(page)
+                        or f"Login failed for '{self.username}'."
+                    )
+
+                _goto(page, self.base_url)
+                nav_links = self._discover_nav_links(page)
+
+                docs = []
+                for title, url in nav_links:
+                    try:
+                        docs.extend(self._crawl_page(page, title, url))
+                    except Exception as e:
+                        print(f"[PMSClient] skipping {title} ({url}): {e}")
+            finally:
+                if context is not None:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+                browser.close()
 
         if not docs:
             raise RuntimeError(
                 "Logged in successfully, but no content could be read "
                 "from the PMS nav pages."
             )
-
         return docs
 
     def _discover_nav_links(self, page):
-        base = settings.PMS_POLICY_URL
+        base = self.base_url
         domain = urlparse(base).netloc
 
         anchors = page.locator("a[href]")
@@ -90,7 +208,7 @@ class PMSClient:
             if any(s in href for s in _SKIP_HREF_SUBSTRINGS):
                 continue
 
-            full_url = urljoin(base, href)
+            full_url = urljoin(base + "/", href)
             if urlparse(full_url).netloc != domain:
                 continue
             if full_url in seen_urls:
@@ -101,9 +219,56 @@ class PMSClient:
 
         return links
 
+    def _still_on_login(self, page) -> bool:
+        """True only on the PMS auth page — not Edit Profile."""
+        try:
+            path = urlparse(page.url or "").path.lower().rstrip("/")
+        except Exception:
+            path = (page.url or "").lower()
+        return path.endswith("/login") or path == "login"
+
+    def _login_error_text(self, page) -> str:
+        try:
+            text = page.evaluate("""
+                () => {
+                    const sels = [
+                        '.alert-danger', '.alert', '.error', '.invalid-feedback',
+                        '.toast-message', '.swal2-html-container', '.text-danger',
+                        '.help-block', '.flash-message'
+                    ];
+                    for (const s of sels) {
+                        const el = document.querySelector(s);
+                        const t = el && el.innerText && el.innerText.trim();
+                        if (t) return t.slice(0, 240);
+                    }
+                    return '';
+                }
+            """) or ""
+            return " ".join(str(text).split())
+        except Exception:
+            return ""
+
+    def _extract_display_name(self, page):
+        try:
+            return page.evaluate("""
+                () => {
+                    const sels = [
+                        '.user-name', '.profile-name', '.navbar .dropdown-toggle',
+                        '.user-info', '.employee-name', '.topbar .username'
+                    ];
+                    for (const s of sels) {
+                        const el = document.querySelector(s);
+                        const t = el && el.innerText && el.innerText.trim();
+                        if (t && t.length < 80) return t;
+                    }
+                    return '';
+                }
+            """) or ""
+        except Exception:
+            return ""
+
     def _crawl_page(self, page, title, url):
-        page.goto(url, wait_until="networkidle")
-        page.wait_for_load_state("domcontentloaded")
+        _goto(page, url)
 
         page_title = page.title() or title
         body_text = page.locator("body").inner_text().strip()
@@ -116,10 +281,7 @@ class PMSClient:
                 "text": body_text,
             })
 
-        # Edit Profile shows field labels in plain text but the actual
-        # values live in <input>/<select> value attributes, invisible to
-        # innerText(). Pull those out explicitly.
-        if "edit-profile" in url:
+        if "edit-profile" in url or "edit_profile" in url:
             profile_text = self._extract_profile_fields(page)
             if profile_text:
                 docs.append({
@@ -128,8 +290,6 @@ class PMSClient:
                     "text": profile_text,
                 })
 
-        # The leave balance (EL/SL/CL remaining) only renders inside the
-        # "Apply Leave" modal, not on the dashboard page itself.
         if "pms_leave/dashboard" in url:
             balance_text = self._extract_leave_balance(page)
             if balance_text:
@@ -139,8 +299,6 @@ class PMSClient:
                     "text": balance_text,
                 })
 
-        # Pages like Policy are just cards linking out to PDFs with the
-        # real content — pull those in too.
         pdf_cards = page.locator(".my_column")
         card_count = pdf_cards.count()
         for i in range(card_count):
@@ -165,50 +323,98 @@ class PMSClient:
         return docs
 
     def _extract_profile_fields(self, page):
-        # Read label text + the actual filled-in input/select value,
-        # skipping password fields and the file upload control.
+        fields = self._extract_profile_fields_dict(page)
+        return "\n".join(f"{k}: {v}" for k, v in fields.items()).strip()
+
+    def _extract_profile_fields_dict(self, page):
         fields = page.evaluate("""
             () => {
-                const out = [];
+                const out = {};
+                const push = (label, value) => {
+                    if (!label || value === undefined || value === null) return;
+                    const l = String(label).replace(/\\s+/g, ' ').replace(/[:*]+$/, '').trim();
+                    const v = String(value).trim();
+                    if (l && v && !out[l]) out[l] = v;
+                };
+
                 document.querySelectorAll('input, select, textarea').forEach(el => {
                     if (el.type === 'password' || el.type === 'file' || el.type === 'hidden') return;
-                    const label = el.closest('div')?.querySelector('label')?.innerText?.trim()
+                    const label = el.closest('.form-group, .mb-3, div')?.querySelector('label')?.innerText
                         || el.getAttribute('placeholder')
                         || el.name;
                     let value = el.tagName === 'SELECT'
                         ? el.options[el.selectedIndex]?.text
                         : el.value;
-                    if (label && value) out.push(`${label}: ${value}`);
+                    push(label, value);
                 });
+
+                document.querySelectorAll('table tr').forEach(tr => {
+                    const cells = tr.querySelectorAll('th, td');
+                    if (cells.length >= 2) push(cells[0].innerText, cells[1].innerText);
+                });
+
+                document.querySelectorAll('dt').forEach(dt => {
+                    const dd = dt.nextElementSibling;
+                    if (dd && dd.tagName === 'DD') push(dt.innerText, dd.innerText);
+                });
+
                 return out;
             }
         """)
-        return "\n".join(fields).strip()
+        return fields or {}
+
+    def _extract_profile_photo(self, page):
+        try:
+            src = page.evaluate("""
+                () => {
+                    const imgs = [...document.querySelectorAll('img')];
+                    const hit = imgs.find(img => {
+                        const s = (img.src || '').toLowerCase();
+                        const c = (img.className || '').toLowerCase();
+                        return s.includes('upload') || s.includes('profile')
+                            || s.includes('avatar') || c.includes('profile')
+                            || c.includes('avatar') || c.includes('user');
+                    });
+                    return hit ? hit.src : '';
+                }
+            """)
+            if not src:
+                return None
+            response = page.context.request.get(src)
+            if not response.ok:
+                return None
+            body = response.body()
+            if body and len(body) < 2_000_000:
+                return body
+        except Exception:
+            return None
+        return None
 
     def _extract_leave_balance(self, page):
         apply_button = page.get_by_text("Apply", exact=False).first
         if apply_button.count() == 0:
             return ""
+        text = ""
         try:
-            apply_button.click()
+            # no_wait_after: Apply opens a modal; do not wait for navigation/networkidle.
+            apply_button.click(no_wait_after=True, timeout=5_000)
             page.wait_for_timeout(1000)
             text = page.locator("body").inner_text()
         except Exception:
             return ""
         finally:
-            # Close the modal without submitting anything.
-            page.keyboard.press("Escape")
-            page.wait_for_timeout(300)
+            try:
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(300)
+            except Exception:
+                pass
 
         if "Available Leaves" not in text:
             return ""
-        # Keep just the relevant snippet, not the whole modal boilerplate.
         idx = text.index("Available Leaves")
         return text[idx:idx + 200].strip()
 
     def _extract_pdf_text(self, page, url):
-        # Use the authenticated browser context to fetch the PDF bytes so
-        # session cookies are sent, then extract text locally.
         response = page.context.request.get(url)
         if not response.ok:
             return ""
@@ -218,20 +424,37 @@ class PMSClient:
         return text.strip()
 
     def _login(self, page):
-        username = page.locator(
-            'input[name="username"], input[placeholder*="user" i], input[type="text"]'
-        ).first
-        password = page.locator(
-            'input[name="password"], input[placeholder*="password" i], input[type="password"]'
-        ).first
+        """Log in with THIS instance's username/password (from the UI form)."""
+        login_url = urljoin(self.base_url + "/", "login")
+        _goto(page, login_url)
 
-        username.fill(settings.PMS_USERNAME)
-        password.fill(settings.PMS_PASSWORD)
+        username = page.locator("#username")
+        password = page.locator("#password")
+        username.wait_for(state="visible", timeout=20_000)
 
-        button = page.get_by_role("button", name="Login")
-        if button.count():
-            button.first.click()
-        else:
-            page.locator('button[type="submit"], input[type="submit"]').first.click()
+        # Clear any autofill, then type the credentials from the Streamlit form.
+        username.fill("")
+        password.fill("")
+        username.fill(self.username)
+        password.fill(self.password)
 
-        page.wait_for_load_state("networkidle")
+        if username.input_value().strip() != self.username:
+            username.fill(self.username)
+        if not password.input_value():
+            password.fill(self.password)
+
+        # Submit without waiting for networkidle after navigation.
+        page.locator('button[type="submit"]').first.click(no_wait_after=True)
+
+        # Poll until the URL leaves /login (success) or an error appears.
+        deadline_ms = 25_000
+        stepped = 0
+        while stepped < deadline_ms:
+            page.wait_for_timeout(500)
+            stepped += 500
+            if not self._still_on_login(page):
+                page.wait_for_timeout(800)
+                return
+            if self._login_error_text(page):
+                return
+        # Leave decision to caller via _still_on_login / _login_error_text.
