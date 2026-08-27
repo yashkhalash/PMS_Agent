@@ -1,9 +1,17 @@
+import json
+from pathlib import Path
 import streamlit as st
 from backend.config import settings
 from backend.rag import RAGEngine
 from backend.pms_client import PMSClient
 
-st.set_page_config(page_title="Nyusoft Employee AI", page_icon="🤖", layout="wide")
+LOGO_PATH = "assets/nyusoft_logo.png"       # full wordmark, for header/sidebar
+ICON_PATH = "assets/nyusoft_icon.png"       # square badge, for favicon/chat avatar
+HISTORY_FILE = Path("data/chat_history.json")
+
+st.set_page_config(page_title="Nyusoft Employee AI", page_icon=ICON_PATH, layout="wide")
+
+st.logo(LOGO_PATH, icon_image=ICON_PATH)
 
 @st.cache_resource
 def get_rag():
@@ -11,10 +19,27 @@ def get_rag():
 
 rag = get_rag()
 
-st.title("🤖 Employee Policy Assistant")
-st.caption("RAG + Playwright • Internal PMS knowledge assistant")
+def load_history():
+    if HISTORY_FILE.exists():
+        try:
+            return json.loads(HISTORY_FILE.read_text())
+        except (json.JSONDecodeError, OSError):
+            return []
+    return []
+
+def save_history(messages):
+    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    HISTORY_FILE.write_text(json.dumps(messages, indent=2))
+
+col_logo, col_title = st.columns([1, 5])
+with col_logo:
+    st.image(LOGO_PATH)
+with col_title:
+    st.title("Employee Policy Assistant")
+    st.caption("RAG + Playwright • Internal PMS knowledge assistant")
 
 with st.sidebar:
+    st.image(LOGO_PATH)
     st.header("PMS Sync")
     st.write("PMS URL:", settings.PMS_POLICY_URL)
     if st.button("🔄 Sync PMS Policies", use_container_width=True):
@@ -37,14 +62,15 @@ with st.sidebar:
     st.divider()
     if st.button("🆕 New Chat", use_container_width=True):
         st.session_state.messages = []
+        save_history([])
         st.rerun()
 
 if "messages" not in st.session_state:
-    st.session_state.messages = []
+    st.session_state.messages = load_history()
 
-# --- render prior turns ---
+# --- render prior turns (persists across reloads/restarts) ---
 for m in st.session_state.messages:
-    avatar = "🧑" if m["role"] == "user" else "🤖"
+    avatar = "🧑" if m["role"] == "user" else ICON_PATH
     with st.chat_message(m["role"], avatar=avatar):
         st.markdown(m["content"])
         if m.get("sources"):
@@ -66,7 +92,7 @@ if question:
         if m["role"] in ("user", "assistant")
     ]
 
-    with st.chat_message("assistant", avatar="🤖"):
+    with st.chat_message("assistant", avatar=ICON_PATH):
         with st.spinner("Searching policy knowledge..."):
             chunks, sources = rag.stream_answer(question, history)
         answer = st.write_stream(chunks)
@@ -78,3 +104,4 @@ if question:
     st.session_state.messages.append({
         "role": "assistant", "content": answer, "sources": sources
     })
+    save_history(st.session_state.messages)
