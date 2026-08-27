@@ -11,100 +11,96 @@ from pypdf import PdfReader
 
 from backend.config import load_settings
 
-# Nav links that don't lead to real content pages, or that mutate
-# state / log the user out — never crawl these.
 _SKIP_HREF_SUBSTRINGS = (
     "logout",
-    "pms_policy/dashboard",  # "Clear" filter action, not a content page
+    "pms_policy/dashboard",
 )
 
 _PROFILE_HREF = re.compile(r"edit[-_]?profile", re.I)
 _PROFILE_TEXT = re.compile(r"edit\s*profile|my\s*profile", re.I)
 
-# NEVER use wait_until="networkidle" — PMS keeps long-polling open and
-# Playwright times out at 30s even after load has already fired.
+# NEVER use wait_until="networkidle" — PMS keeps long-polling open.
 _NAV_WAIT = "commit"
 _POST_NAV_MS = 1200
 _CHROMIUM_READY = False
 
-# Streamlit Cloud / container-friendly Chromium flags.
 _LAUNCH_ARGS = [
     "--no-sandbox",
     "--disable-dev-shm-usage",
     "--disable-gpu",
     "--disable-software-rasterizer",
+    "--single-process",
 ]
 
 
 def _ensure_playwright_browsers_path() -> None:
-    preferred = Path.home() / ".cache" / "ms-playwright"
-    preferred.mkdir(parents=True, exist_ok=True)
+    # Prefer home cache; fall back to /tmp on restricted hosts.
+    candidates = [
+        Path.home() / ".cache" / "ms-playwright",
+        Path("/tmp") / "ms-playwright",
+    ]
     current = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
-    broken = (
-        not current
-        or "cursor-sandbox-cache" in current
-        or not Path(current).exists()
-    )
-    if broken:
-        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(preferred)
+    if current and "cursor-sandbox-cache" not in current:
+        path = Path(current)
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(path)
+            return
+        except OSError:
+            pass
+
+    for preferred in candidates:
+        try:
+            preferred.mkdir(parents=True, exist_ok=True)
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(preferred)
+            return
+        except OSError:
+            continue
 
 
 def ensure_chromium_installed() -> None:
-    """
-    Download Chromium into the user cache when missing.
-    Required on Streamlit Community Cloud (pip installs Playwright, not browsers).
-    """
+    """Install Chromium for the installed Playwright version (Streamlit Cloud)."""
     global _CHROMIUM_READY
     if _CHROMIUM_READY:
         return
 
     _ensure_playwright_browsers_path()
-    # Idempotent: downloads only if this Playwright version's browser is missing.
     cmd = [sys.executable, "-m", "playwright", "install", "chromium"]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
     if result.returncode != 0:
         raise RuntimeError(
-            "Failed to install Playwright Chromium on this host.\n"
-            f"Command: {' '.join(cmd)}\n"
-            f"{(result.stderr or result.stdout or '')[:800]}"
+            "Failed to install Playwright Chromium.\n"
+            f"{(result.stderr or result.stdout or '')[:1000]}"
         )
-
     _CHROMIUM_READY = True
 
 
 def _launch_browser(playwright):
     global _CHROMIUM_READY
     ensure_chromium_installed()
-    last_err = None
-    for kwargs in (
-        {"headless": True, "args": _LAUNCH_ARGS},
-        {"headless": True, "args": _LAUNCH_ARGS, "channel": "chromium"},
-    ):
+    try:
+        return playwright.chromium.launch(headless=True, args=_LAUNCH_ARGS)
+    except Exception as first_err:
+        # Re-download matching browser build once, then retry.
+        _CHROMIUM_READY = False
+        ensure_chromium_installed()
         try:
-            return playwright.chromium.launch(**kwargs)
-        except Exception as err:
-            last_err = err
-            if "Executable doesn't exist" not in str(err):
-                continue
-            _CHROMIUM_READY = False
-            cmd = [sys.executable, "-m", "playwright", "install", "chromium"]
-            subprocess.run(cmd, capture_output=True, text=True)
-            _CHROMIUM_READY = True
-            try:
-                return playwright.chromium.launch(headless=True, args=_LAUNCH_ARGS)
-            except Exception as retry_err:
-                last_err = retry_err
-
-    raise RuntimeError(
-        "Playwright Chromium is not available.\n"
-        "On Streamlit Cloud, ensure packages.txt is deployed, then redeploy.\n"
-        f"Original error: {last_err}"
-    ) from last_err
+            return playwright.chromium.launch(headless=True, args=_LAUNCH_ARGS)
+        except Exception as second_err:
+            raise RuntimeError(
+                "Playwright Chromium could not start on this host.\n"
+                "Redeploy after packages.txt is on the repo root.\n"
+                f"Original error: {second_err}"
+            ) from second_err
 
 
 def _new_page(browser):
     context = browser.new_context(ignore_https_errors=True)
-    # Keep defaults away from networkidle-style long waits.
     context.set_default_timeout(20_000)
     context.set_default_navigation_timeout(45_000)
     page = context.new_page()
@@ -112,7 +108,6 @@ def _new_page(browser):
 
 
 def _goto(page, url: str):
-    """Navigate without waiting for network idle (PMS never goes idle)."""
     page.goto(url, wait_until=_NAV_WAIT, timeout=45_000)
     try:
         page.wait_for_load_state("domcontentloaded", timeout=15_000)
@@ -122,11 +117,7 @@ def _goto(page, url: str):
 
 
 class PMSClient:
-    """
-    Adapter for the internal PMS portal.
-
-    Username/password come ONLY from the login form (session), never from .env.
-    """
+    """PMS portal adapter. Credentials come only from the login form."""
 
     def __init__(self, username: str, password: str, base_url: str | None = None):
         self.username = (username or "").strip()
@@ -134,7 +125,6 @@ class PMSClient:
         self.base_url = (base_url or load_settings().PMS_POLICY_URL).rstrip("/")
 
     def login_and_load_employee(self) -> dict:
-        """Authenticate with the supplied PMS credentials, then load profile."""
         if not self.username or not self.password:
             raise RuntimeError("User name and password are required.")
 
@@ -202,6 +192,7 @@ class PMSClient:
             raise RuntimeError("Sign in first so PMS credentials are available.")
 
         context = None
+        docs = []
         with sync_playwright() as p:
             browser = _launch_browser(p)
             try:
@@ -217,7 +208,6 @@ class PMSClient:
                 _goto(page, self.base_url)
                 nav_links = self._discover_nav_links(page)
 
-                docs = []
                 for title, url in nav_links:
                     try:
                         docs.extend(self._crawl_page(page, title, url))
@@ -241,10 +231,8 @@ class PMSClient:
     def _discover_nav_links(self, page):
         base = self.base_url
         domain = urlparse(base).netloc
-
         anchors = page.locator("a[href]")
         count = anchors.count()
-
         seen_urls = set()
         links = []
         for i in range(count):
@@ -257,20 +245,16 @@ class PMSClient:
                 continue
             if any(s in href for s in _SKIP_HREF_SUBSTRINGS):
                 continue
-
             full_url = urljoin(base + "/", href)
             if urlparse(full_url).netloc != domain:
                 continue
             if full_url in seen_urls:
                 continue
-
             seen_urls.add(full_url)
             links.append((text, full_url))
-
         return links
 
     def _still_on_login(self, page) -> bool:
-        """True only on the PMS auth page — not Edit Profile."""
         try:
             path = urlparse(page.url or "").path.lower().rstrip("/")
         except Exception:
@@ -319,17 +303,11 @@ class PMSClient:
 
     def _crawl_page(self, page, title, url):
         _goto(page, url)
-
         page_title = page.title() or title
         body_text = page.locator("body").inner_text().strip()
-
         docs = []
         if body_text:
-            docs.append({
-                "title": page_title,
-                "url": url,
-                "text": body_text,
-            })
+            docs.append({"title": page_title, "url": url, "text": body_text})
 
         if "edit-profile" in url or "edit_profile" in url:
             profile_text = self._extract_profile_fields(page)
@@ -350,8 +328,7 @@ class PMSClient:
                 })
 
         pdf_cards = page.locator(".my_column")
-        card_count = pdf_cards.count()
-        for i in range(card_count):
+        for i in range(pdf_cards.count()):
             card = pdf_cards.nth(i)
             title_locator = card.locator(".my_card p").first
             link_locator = card.locator("a[href]").first
@@ -369,7 +346,6 @@ class PMSClient:
                     "url": pdf_url,
                     "text": text,
                 })
-
         return docs
 
     def _extract_profile_fields(self, page):
@@ -386,7 +362,6 @@ class PMSClient:
                     const v = String(value).trim();
                     if (l && v && !out[l]) out[l] = v;
                 };
-
                 document.querySelectorAll('input, select, textarea').forEach(el => {
                     if (el.type === 'password' || el.type === 'file' || el.type === 'hidden') return;
                     const label = el.closest('.form-group, .mb-3, div')?.querySelector('label')?.innerText
@@ -397,17 +372,14 @@ class PMSClient:
                         : el.value;
                     push(label, value);
                 });
-
                 document.querySelectorAll('table tr').forEach(tr => {
                     const cells = tr.querySelectorAll('th, td');
                     if (cells.length >= 2) push(cells[0].innerText, cells[1].innerText);
                 });
-
                 document.querySelectorAll('dt').forEach(dt => {
                     const dd = dt.nextElementSibling;
                     if (dd && dd.tagName === 'DD') push(dt.innerText, dd.innerText);
                 });
-
                 return out;
             }
         """)
@@ -446,7 +418,6 @@ class PMSClient:
             return ""
         text = ""
         try:
-            # no_wait_after: Apply opens a modal; do not wait for navigation/networkidle.
             apply_button.click(no_wait_after=True, timeout=5_000)
             page.wait_for_timeout(1000)
             text = page.locator("body").inner_text()
@@ -458,7 +429,6 @@ class PMSClient:
                 page.wait_for_timeout(300)
             except Exception:
                 pass
-
         if "Available Leaves" not in text:
             return ""
         idx = text.index("Available Leaves")
@@ -474,7 +444,6 @@ class PMSClient:
         return text.strip()
 
     def _login(self, page):
-        """Log in with THIS instance's username/password (from the UI form)."""
         login_url = urljoin(self.base_url + "/", "login")
         _goto(page, login_url)
 
@@ -482,7 +451,6 @@ class PMSClient:
         password = page.locator("#password")
         username.wait_for(state="visible", timeout=20_000)
 
-        # Clear any autofill, then type the credentials from the Streamlit form.
         username.fill("")
         password.fill("")
         username.fill(self.username)
@@ -493,13 +461,10 @@ class PMSClient:
         if not password.input_value():
             password.fill(self.password)
 
-        # Submit without waiting for networkidle after navigation.
         page.locator('button[type="submit"]').first.click(no_wait_after=True)
 
-        # Poll until the URL leaves /login (success) or an error appears.
-        deadline_ms = 25_000
         stepped = 0
-        while stepped < deadline_ms:
+        while stepped < 25_000:
             page.wait_for_timeout(500)
             stepped += 500
             if not self._still_on_login(page):
@@ -507,4 +472,3 @@ class PMSClient:
                 return
             if self._login_error_text(page):
                 return
-        # Leave decision to caller via _still_on_login / _login_error_text.
